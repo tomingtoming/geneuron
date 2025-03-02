@@ -2,6 +2,17 @@
 
 This document outlines the development practices and coding standards for the Geneuron project.
 
+## Language Settings
+- Always write code and comments in English.
+- Use proper English variable names, function names, and class names.
+- All documentation files (README, docs) should be written in English.
+- Follow standard English naming conventions appropriate for the programming language being used.
+
+## Code Style
+- Use clear and concise code structures.
+- Add appropriate comments to explain complex logic.
+- Follow the project's established coding style and conventions.
+
 ## TypeScript Development Best Practices
 
 When working with TypeScript code in this project, follow these guidelines:
