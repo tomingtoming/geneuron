@@ -24,21 +24,8 @@ export function setupWorld(scene: THREE.Scene) {
     minEnergyToReproduce: 50
   };
 
-  // Add a ground plane grid for reference
-  const gridHelper = new THREE.GridHelper(settings.size, settings.gridSize, 0x444444, 0x222222);
-  gridHelper.rotation.x = Math.PI / 2; // Rotate grid to XY plane for top-down view
-  scene.add(gridHelper);
-
-  // Add world boundaries visualization
-  const boundaryGeometry = new THREE.BoxGeometry(settings.size, settings.size, 1);
-  const boundaryEdges = new THREE.EdgesGeometry(boundaryGeometry);
-  const boundaryLines = new THREE.LineSegments(
-    boundaryEdges,
-    new THREE.LineBasicMaterial({ color: 0x3a7ca5 })
-  );
-  boundaryLines.rotation.x = Math.PI / 2; // Align with grid
-  scene.add(boundaryLines);
-
+  // グリッドとバウンダリボックスの表示を削除
+  
   // Methods to update world settings
   const updateSettings = (newSettings: Partial<WorldSettings>) => {
     Object.assign(settings, newSettings);
