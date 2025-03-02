@@ -566,11 +566,15 @@ export async function initializeSimulation(container: HTMLDivElement) {
           !selectedCreature.isDead && 
           activeCreatures.has(selectedCreature.id)
         ) {
+          // 修正：Creatureを選択した時に常にトップダウン表示を維持する
+          // カメラのx, y座標のみを更新し、z座標（高さ）は変更しない
           camera.position.set(
             selectedCreature.position.x,
             selectedCreature.position.y,
-            30 // Maintain top-down view height
+            camera.position.z // 現在のz位置を維持
           );
+          // トップダウン視点を維持するため、lookAtの代わりに直接カメラ位置を変更
+          controls.target.set(selectedCreature.position.x, selectedCreature.position.y, 0);
         }
       }
       
