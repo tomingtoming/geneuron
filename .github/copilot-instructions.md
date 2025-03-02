@@ -13,6 +13,13 @@ This document outlines the development practices and coding standards for the Ge
 - Add appropriate comments to explain complex logic.
 - Follow the project's established coding style and conventions.
 
+## Comment Guidelines
+- Do NOT include change history or commit message-like comments in code (e.g., "Remove grid and boundary box display", "Fixed bug in calculation", etc.).
+- Comments should ONLY explain the purpose, functionality, or reasoning behind the code.
+- Focus on describing WHAT the code does and WHY, not when it was changed or by whom.
+- Avoid temporal references like "now", "previously", "updated to", or "changed from".
+- Never reference the editing process in comments.
+
 ## TypeScript Development Best Practices
 
 When working with TypeScript code in this project, follow these guidelines:
