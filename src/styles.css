@@ -80,6 +80,30 @@ body {
   right: 0;
 }
 
+.performance-panel {
+  position: absolute;
+  top: 150px;
+  left: 0;
+  pointer-events: auto;
+  background-color: rgba(0, 0, 0, 0.7);
+  border: 1px solid #444;
+  border-radius: 5px;
+  padding: 10px;
+  margin: 10px;
+  max-width: 300px;
+  color: #e0e0e0;
+}
+
+.performance-panel h4 {
+  margin: 10px 0 5px 0;
+  color: #4a90e2;
+}
+
+.performance-panel p {
+  margin: 3px 0;
+  font-size: 0.9em;
+}
+
 button {
   background-color: #3a7ca5;
   color: white;

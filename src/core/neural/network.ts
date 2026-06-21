@@ -9,6 +9,70 @@ export interface NeuralNetworkConfig {
   activationOutput?: ActivationIdentifier;
 }
 
+export class NeuralNetworkError extends Error {
+  constructor(message: string, options?: ErrorOptions) {
+    super(message, options);
+    this.name = 'NeuralNetworkError';
+  }
+}
+
+export class NetworkInitializationError extends NeuralNetworkError {
+  constructor(message: string, options?: ErrorOptions) {
+    super(message, options);
+    this.name = 'NetworkInitializationError';
+  }
+}
+
+export class NetworkDisposedError extends NeuralNetworkError {
+  constructor(message: string = 'Cannot use a disposed neural network', options?: ErrorOptions) {
+    super(message, options);
+    this.name = 'NetworkDisposedError';
+  }
+}
+
+let isBackendInitialized = false;
+
+/**
+ * Initialize TensorFlow.js backend
+ */
+async function initializeBackend(): Promise<void> {
+  if (isBackendInitialized) return;
+
+  console.log('Initializing TensorFlow.js backend');
+  
+  try {
+    // Force garbage collection before initialization
+    tf.disposeVariables();
+    tf.engine().startScope(); // Start a scope to track tensors
+    
+    // First try WebGL
+    try {
+      await tf.setBackend('webgl');
+      await tf.ready();
+      console.log('Using WebGL backend');
+      isBackendInitialized = true;
+      return;
+    } catch (err) {
+      console.warn('WebGL backend failed:', err);
+    }
+    
+    // Fallback to CPU
+    try {
+      await tf.setBackend('cpu');
+      await tf.ready();
+      console.log('Using CPU backend');
+      isBackendInitialized = true;
+      return;
+    } catch (err) {
+      console.error('CPU backend failed:', err);
+      throw err;
+    }
+  } catch (error) {
+    tf.engine().endScope(); // Clean up scope on error
+    throw new NetworkInitializationError('Failed to initialize TensorFlow backend', { cause: error });
+  }
+}
+
 /**
  * Neural network implementation using TensorFlow.js.
  * Handles creature brains with proper tensor management to prevent memory leaks.
@@ -39,22 +103,13 @@ export class NeuralNetwork {
     if (this.isInitialized) return;
 
     try {
-      // Ensure we're in a browser environment
-      if (typeof window === 'undefined') {
-        throw new Error('Neural network initialization requires a browser environment');
-      }
+      // Initialize backend if not already done
+      await initializeBackend();
 
-      // Check if TensorFlow.js is properly loaded
-      if (!tf || !tf.sequential) {
-        throw new Error('TensorFlow.js is not properly loaded');
-      }
-
-      // Create model layers synchronously inside tidy
       tf.tidy(() => {
-        // Essential log for debugging initialization issues
         console.log('Building neural network model');
         
-        // Add first hidden layer
+        // Add first hidden layer with input shape
         this.model.add(tf.layers.dense({
           units: this.config.hiddenLayers![0],
           inputShape: [this.config.inputSize],
@@ -62,7 +117,7 @@ export class NeuralNetwork {
           kernelInitializer: 'glorotNormal'
         }));
 
-        // Add additional hidden layers if specified
+        // Add additional hidden layers
         for (let i = 1; i < this.config.hiddenLayers!.length; i++) {
           this.model.add(tf.layers.dense({
             units: this.config.hiddenLayers![i],
@@ -77,16 +132,25 @@ export class NeuralNetwork {
           activation: this.config.activationOutput,
           kernelInitializer: 'glorotNormal'
         }));
+
+        // Compile model with default optimizer
+        this.model.compile({
+          optimizer: tf.train.adam(0.01),
+          loss: 'meanSquaredError'
+        });
       });
 
-      // Get model summary outside of tidy
-      await this.model.summary();
+      // Get model summary for debugging
+      this.model.summary();
       
       this.isInitialized = true;
+      console.log('Neural network initialized successfully');
     } catch (error) {
-      console.error('Failed to initialize neural network:', error);
+      console.error('Neural network initialization failed:', error);
       this.isInitialized = false;
-      throw error;
+      throw error instanceof NetworkInitializationError 
+        ? error 
+        : new NetworkInitializationError('Failed to initialize neural network', { cause: error });
     }
   }
 
@@ -98,11 +162,11 @@ export class NeuralNetwork {
    */
   predict(inputs: number[]): number[] {
     if (this.isDisposed) {
-      throw new Error('Cannot use a disposed neural network');
+      throw new NetworkDisposedError();
     }
 
     if (!this.isInitialized) {
-      throw new Error('Neural network not initialized. Call init() first.');
+      throw new NetworkInitializationError('Neural network not initialized. Call init() first.');
     }
 
     return tf.tidy(() => {
@@ -117,8 +181,38 @@ export class NeuralNetwork {
         return Array.from(outputTensor.dataSync());
       } catch (error) {
         console.error('Error during neural network prediction:', error);
-        // Return zeros as fallback
-        return Array(this.config.outputSize).fill(0);
+        throw new NeuralNetworkError('Prediction failed', { cause: error });
+      }
+    });
+  }
+
+  /**
+   * Predict outputs for multiple inputs in a batch
+   * @param inputs Array of input arrays
+   * @returns Array of output arrays
+   */
+  predictBatch(inputs: number[][]): number[][] {
+    if (this.isDisposed) {
+      throw new NetworkDisposedError();
+    }
+
+    if (!this.isInitialized) {
+      throw new NetworkInitializationError('Neural network not initialized. Call init() first.');
+    }
+
+    return tf.tidy(() => {
+      try {
+        // Create input tensor for whole batch
+        const inputTensor = tf.tensor2d(inputs);
+        
+        // Get predictions
+        const outputTensor = this.model.predict(inputTensor) as tf.Tensor;
+        
+        // Convert to array
+        return outputTensor.arraySync() as number[][];
+      } catch (error) {
+        console.error('Error during neural network batch prediction:', error);
+        throw new NeuralNetworkError('Batch prediction failed', { cause: error });
       }
     });
   }
@@ -129,7 +223,7 @@ export class NeuralNetwork {
    */
   getWeights(): Float32Array[] {
     if (this.isDisposed) {
-      throw new Error('Cannot get weights from a disposed neural network');
+      throw new NetworkDisposedError();
     }
 
     return tf.tidy(() => {
@@ -145,7 +239,7 @@ export class NeuralNetwork {
    */
   setWeights(weights: Float32Array[]): void {
     if (this.isDisposed) {
-      throw new Error('Cannot set weights on a disposed neural network');
+      throw new NetworkDisposedError();
     }
 
     tf.tidy(() => {
@@ -153,7 +247,7 @@ export class NeuralNetwork {
       
       // Verify that weights array matches the expected length
       if (weights.length !== originalWeights.length) {
-        throw new Error(`Weight array length mismatch: expected ${originalWeights.length}, got ${weights.length}`);
+        throw new NeuralNetworkError(`Weight array length mismatch: expected ${originalWeights.length}, got ${weights.length}`);
       }
 
       const tensors = weights.map((w, i) => {
@@ -183,7 +277,7 @@ export class NeuralNetwork {
    */
   clone(): NeuralNetwork {
     if (this.isDisposed) {
-      throw new Error('Cannot clone a disposed neural network');
+      throw new NetworkDisposedError();
     }
     const clone = new NeuralNetwork(this.config);
     const weights = this.getWeights();
@@ -200,7 +294,7 @@ export class NeuralNetwork {
    */
   mutate(mutationRate: number = 0.1, mutationAmount: number = 0.2): NeuralNetwork {
     if (this.isDisposed) {
-      throw new Error('Cannot mutate a disposed neural network');
+      throw new NetworkDisposedError();
     }
     const mutated = new NeuralNetwork(this.config);
     const weights = this.getWeights();
@@ -240,7 +334,7 @@ export class NeuralNetwork {
     mutationAmount: number = 0.2
   ): NeuralNetwork {
     if (this.isDisposed || other.isDisposed) {
-      throw new Error('Cannot perform crossover with a disposed neural network');
+      throw new NetworkDisposedError();
     }
 
     const child = new NeuralNetwork(this.config);
@@ -291,6 +385,7 @@ export class NeuralNetwork {
       tf.tidy(() => {
         try {
           this.model.dispose();
+          console.log('Neural network disposed successfully');
         } catch (error) {
           console.error('Error disposing neural network:', error);
         }

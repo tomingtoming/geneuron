@@ -1,25 +1,25 @@
 import React, { useState } from 'react';
+import { Creature } from '../core/creature/creature';
 
-interface NeuralNetworkInfo {
-  inputSize: number;
-  outputSize: number;
-  hiddenLayers: number[];
-}
-
-interface CreatureInfoProps {
-  creature: {
-    id: string;
-    age: number;
-    energy: number;
-    generation: number;
-    neuralNetwork: NeuralNetworkInfo;
-    position: { x: number; y: number };
-    velocity: { x: number; y: number };
-    rotation: number;
-    fitness: number;
-    children: number;
+type CreatureInfoProps = {
+  creature: Pick<Creature, 
+    'id' | 
+    'age' | 
+    'energy' | 
+    'generation' | 
+    'position' | 
+    'velocity' | 
+    'rotation' | 
+    'fitness' | 
+    'children'
+  > & {
+    brain: {
+      inputSize: number;
+      outputSize: number;
+      hiddenLayers: number[];
+    };
   };
-}
+};
 
 const CreatureInfo: React.FC<CreatureInfoProps> = ({ creature }) => {
   const [showDetails, setShowDetails] = useState(false);
@@ -53,9 +53,9 @@ const CreatureInfo: React.FC<CreatureInfoProps> = ({ creature }) => {
             <p><strong>Rotation:</strong> {formatNumber(creature.rotation)} rad</p>
             
             <h4>Neural Network</h4>
-            <p><strong>Inputs:</strong> {creature.neuralNetwork.inputSize}</p>
-            <p><strong>Hidden Layers:</strong> [{creature.neuralNetwork.hiddenLayers.join(', ')}]</p>
-            <p><strong>Outputs:</strong> {creature.neuralNetwork.outputSize}</p>
+            <p><strong>Inputs:</strong> {creature.brain.inputSize}</p>
+            <p><strong>Hidden Layers:</strong> [{creature.brain.hiddenLayers.join(', ')}]</p>
+            <p><strong>Outputs:</strong> {creature.brain.outputSize}</p>
           </>
         )}
       </div>

@@ -24,7 +24,7 @@ export function setupWorld(scene: THREE.Scene) {
     minEnergyToReproduce: 50
   };
 
-  // グリッドとバウンダリボックスの表示を削除
+  // Remove grid and boundary box display
   
   // Methods to update world settings
   const updateSettings = (newSettings: Partial<WorldSettings>) => {

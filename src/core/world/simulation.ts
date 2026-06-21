@@ -1,10 +1,12 @@
 import * as THREE from 'three';
 import { OrbitControls } from 'three/examples/jsm/controls/OrbitControls.js';
 import * as tf from '@tensorflow/tfjs';
-import { createCreature, breedCreatures, Creature } from '../creature/creature';
+import { createCreature, breedCreatures, Creature, batchUpdateCreatures } from '../creature/creature';
 import { createFood, removeFood, Food } from '../food/food';
 import { setupWorld } from './world';
 import { checkFoodCollisions, checkCreatureCollisions, updatePositions } from '../physics/physics';
+import { InitializationError, ResourceError } from './types';
+import { NetworkInitializationError } from '../neural/network';
 
 // Track initialization state
 let isBackendInitialized = false;
@@ -17,43 +19,225 @@ export interface SimulationStats {
   elapsedTime: number;
 }
 
+export interface PerformanceMetrics {
+  renderTime: number;
+  updateTime: number;
+  physicsTime: number;
+  neuralNetworkTime: number;
+  frameTime: number;
+  memoryUsage: {
+    geometries: number;
+    textures: number;
+    tensors: number;
+  };
+}
+
+// Performance monitoring state
+let performanceMetrics: PerformanceMetrics = {
+  renderTime: 0,
+  updateTime: 0,
+  physicsTime: 0,
+  neuralNetworkTime: 0,
+  frameTime: 0,
+  memoryUsage: {
+    geometries: 0,
+    textures: 0,
+    tensors: 0,
+  },
+};
+
+function updatePerformanceMetrics(renderer: THREE.WebGLRenderer): void {
+  try {
+    // Update memory usage
+    performanceMetrics.memoryUsage = {
+      geometries: renderer.info.memory.geometries,
+      textures: renderer.info.memory.textures,
+      tensors: tf.memory().numTensors,
+    };
+  } catch (error) {
+    console.error('Error updating performance metrics:', error);
+  }
+}
+
+// Debug mode flag
+const DEBUG = true;
+
 /**
  * Try to initialize TensorFlow.js with the best available backend
  */
 async function initializeTensorFlow(): Promise<void> {
   if (isBackendInitialized) return;
 
-  console.log('Starting TensorFlow.js initialization');
+  if (DEBUG) console.log('[Debug] Starting TensorFlow.js initialization');
   
   try {
     // First try to initialize with WebGL
     try {
-      console.log('Attempting to initialize WebGL backend');
+      if (DEBUG) console.log('[Debug] Attempting to initialize WebGL backend');
+      
+      // Force garbage collection before initialization
+      tf.disposeVariables();
+      tf.tidy(() => {}); // Clean up any hanging tensors
+      
+      // Check if WebGL is available
+      const canvas = document.createElement('canvas');
+      const gl = canvas.getContext('webgl2') || canvas.getContext('webgl');
+      if (!gl) {
+        throw new Error('WebGL not supported in this browser');
+      }
+      
       await tf.setBackend('webgl');
       await tf.ready();
-      console.log('Successfully initialized WebGL backend');
+      
+      // Verify WebGL backend is working
+      if (tf.getBackend() !== 'webgl') {
+        throw new Error('WebGL backend not activated');
+      }
+      
+      // Test tensor operations
+      const testTensor = tf.tensor2d([[1, 2], [3, 4]]);
+      testTensor.dispose();
+      
+      if (DEBUG) console.log('[Debug] Successfully initialized WebGL backend');
       isBackendInitialized = true;
       return;
     } catch (webglError) {
-      console.warn('WebGL backend initialization failed:', webglError);
+      if (DEBUG) {
+        console.warn('[Debug] WebGL backend initialization failed:', webglError);
+        console.warn('[Debug] WebGL Error Details:', {
+          backend: tf.getBackend(),
+          memory: tf.memory(),
+          error: webglError instanceof Error ? webglError.message : 'Unknown error'
+        });
+      }
+
+      // Try to recover WebGL context if lost
+      const canvas = document.createElement('canvas');
+      const gl = canvas.getContext('webgl2') || canvas.getContext('webgl');
+      if (gl && gl.getExtension('WEBGL_lose_context')) {
+        gl.getExtension('WEBGL_lose_context').restoreContext();
+      }
     }
 
     // If WebGL fails, try CPU backend
     try {
-      console.log('Falling back to CPU backend');
+      if (DEBUG) console.log('[Debug] Falling back to CPU backend');
+      
+      // Force garbage collection before trying CPU
+      tf.disposeVariables();
+      tf.tidy(() => {});
+      
       await tf.setBackend('cpu');
       await tf.ready();
-      console.log('Successfully initialized CPU backend');
+      
+      // Verify CPU backend is working
+      if (!tf.getBackend()) {
+        throw new Error('CPU backend not activated');
+      }
+      
+      if (DEBUG) console.log('[Debug] Successfully initialized CPU backend');
       isBackendInitialized = true;
       return;
     } catch (cpuError) {
-      console.error('CPU backend initialization failed:', cpuError);
+      if (DEBUG) {
+        console.error('[Debug] CPU backend initialization failed:', cpuError);
+        console.error('[Debug] CPU Error Details:', {
+          backend: tf.getBackend(),
+          memory: tf.memory(),
+          error: cpuError instanceof Error ? cpuError.message : 'Unknown error'
+        });
+      }
+      throw cpuError;
+    }
+  } catch (error) {
+    if (DEBUG) {
+      console.error('[Debug] Failed to initialize TensorFlow.js:', error);
+      console.error('[Debug] Environment Details:', {
+        backend: tf.getBackend(),
+        memory: tf.memory(),
+        browserInfo: navigator.userAgent,
+        windowDimensions: {
+          width: window.innerWidth,
+          height: window.innerHeight
+        }
+      });
+    }
+    throw new InitializationError('Failed to initialize TensorFlow.js backend', { cause: error });
+  }
+}
+
+/**
+ * Safely dispose of TensorFlow.js resources
+ */
+function cleanupTensorFlowResources(): void {
+  try {
+    // Get initial memory stats
+    const initialMemory = tf.memory();
+    
+    // Dispose of all variables
+    tf.disposeVariables();
+    
+    // Force garbage collection of any remaining tensors
+    tf.tidy(() => {
+      // Empty tidy block to trigger cleanup
+    });
+    
+    // Verify cleanup
+    const finalMemory = tf.memory();
+    if (finalMemory.numTensors > initialMemory.numTensors * 0.1) {
+      console.warn('Potential memory leak: some tensors remain after cleanup');
+      console.log('Memory before cleanup:', initialMemory);
+      console.log('Memory after cleanup:', finalMemory);
+    }
+  } catch (error) {
+    console.error('Error cleaning up TensorFlow resources:', error);
+    throw new ResourceError('Failed to clean up TensorFlow.js resources', { cause: error });
+  }
+}
+
+/**
+ * Safely dispose of Three.js resources
+ */
+function cleanupThreeJsResources(
+  scene: THREE.Scene,
+  renderer: THREE.WebGLRenderer,
+  controls: OrbitControls
+): void {
+  try {
+    // Dispose of all scene objects recursively
+    scene.traverse((object) => {
+      if (object instanceof THREE.Mesh) {
+        if (object.geometry) {
+          object.geometry.dispose();
+        }
+        
+        if (Array.isArray(object.material)) {
+          object.material.forEach(material => {
+            if (material.map) material.map.dispose();
+            material.dispose();
+          });
+        } else if (object.material) {
+          if (object.material.map) object.material.map.dispose();
+          object.material.dispose();
+        }
+      }
+    });
+
+    // Clear scene
+    while (scene.children.length > 0) {
+      scene.remove(scene.children[0]);
     }
 
-    throw new Error('Could not initialize any TensorFlow.js backend');
+    // Dispose of renderer
+    renderer.dispose();
+    renderer.forceContextLoss();
+    renderer.domElement.remove();
+
+    // Clean up controls
+    controls.dispose();
   } catch (error) {
-    console.error('Failed to initialize TensorFlow.js:', error);
-    throw error;
+    console.error('Error cleaning up Three.js resources:', error);
+    throw new ResourceError('Failed to clean up Three.js resources', { cause: error });
   }
 }
 
@@ -63,50 +247,100 @@ async function initializeTensorFlow(): Promise<void> {
  * @returns Object with simulation control functions
  */
 export async function initializeSimulation(container: HTMLDivElement) {
+  if (DEBUG) console.log('[Debug] Starting simulation initialization');
+  
   try {
-    console.log('Starting simulation initialization');
-    
     // Validate container
-    if (!container || !container.isConnected) {
-      throw new Error('Invalid or disconnected container element');
+    if (!container) {
+      throw new InitializationError('Container element is null or undefined');
     }
-    console.log('Container validation passed');
+    
+    if (!container.isConnected) {
+      throw new InitializationError('Container element is not connected to the DOM');
+    }
+
+    if (DEBUG) {
+      console.log('[Debug] Container validation:', {
+        width: container.clientWidth,
+        height: container.clientHeight,
+        isVisible: container.offsetParent !== null,
+        style: window.getComputedStyle(container)
+      });
+    }
     
     // Initialize TensorFlow.js first
     await initializeTensorFlow();
     
-    // Create basic Three.js scene
-    console.log('Creating Three.js scene');
-    const scene = new THREE.Scene();
-    scene.background = new THREE.Color(0x161b33);
+    // Create Three.js scene with error tracking
+    if (DEBUG) console.log('[Debug] Creating Three.js scene');
     
-    // Add ambient light
-    const ambientLight = new THREE.AmbientLight(0xffffff, 0.6);
-    scene.add(ambientLight);
+    let scene: THREE.Scene;
+    try {
+      scene = new THREE.Scene();
+      scene.background = new THREE.Color(0x161b33);
+      
+      if (DEBUG) console.log('[Debug] Scene created successfully');
+    } catch (error) {
+      throw new InitializationError('Failed to create Three.js scene', { cause: error });
+    }
     
-    // Add directional light
-    const directionalLight = new THREE.DirectionalLight(0xffffff, 0.8);
-    directionalLight.position.set(0, 10, 5);
-    scene.add(directionalLight);
+    // Add lights with error tracking
+    try {
+      const ambientLight = new THREE.AmbientLight(0xffffff, 0.6);
+      scene.add(ambientLight);
+      
+      const directionalLight = new THREE.DirectionalLight(0xffffff, 0.8);
+      directionalLight.position.set(0, 10, 5);
+      scene.add(directionalLight);
+      
+      if (DEBUG) console.log('[Debug] Lights added successfully');
+    } catch (error) {
+      throw new InitializationError('Failed to create lights', { cause: error });
+    }
 
-    // Get container dimensions
+    // Get container dimensions with validation
     const containerWidth = container.clientWidth || window.innerWidth;
     const containerHeight = container.clientHeight || window.innerHeight;
     
-    console.log('Setting up camera and renderer');
-    // Create camera
-    const camera = new THREE.PerspectiveCamera(
-      70, 
-      containerWidth / containerHeight,
-      0.1, 
-      1000
-    );
-    camera.position.z = 15;
+    if (containerWidth === 0 || containerHeight === 0) {
+      throw new InitializationError('Invalid container dimensions: width or height is 0');
+    }
 
-    // Create renderer with error handling
+    if (DEBUG) {
+      console.log('[Debug] Container dimensions:', {
+        width: containerWidth,
+        height: containerHeight,
+        aspectRatio: containerWidth / containerHeight
+      });
+    }
+    
+    // Create camera with validation
+    let camera: THREE.PerspectiveCamera;
+    try {
+      camera = new THREE.PerspectiveCamera(
+        70,
+        containerWidth / containerHeight,
+        0.1,
+        1000
+      );
+      camera.position.z = 15;
+      
+      if (DEBUG) console.log('[Debug] Camera created successfully');
+    } catch (error) {
+      throw new InitializationError('Failed to create camera', { cause: error });
+    }
+
+    // Create renderer with comprehensive error handling
     let renderer: THREE.WebGLRenderer;
     try {
-      renderer = new THREE.WebGLRenderer({ 
+      // Check WebGL support
+      const canvas = document.createElement('canvas');
+      const gl = canvas.getContext('webgl2') || canvas.getContext('webgl');
+      if (!gl) {
+        throw new Error('WebGL not supported in this browser');
+      }
+
+      renderer = new THREE.WebGLRenderer({
         antialias: true,
         powerPreference: 'high-performance',
         alpha: true
@@ -117,19 +351,30 @@ export async function initializeSimulation(container: HTMLDivElement) {
         throw new Error('WebGL context creation failed');
       }
       
+      // Configure renderer
       renderer.setSize(containerWidth, containerHeight);
-      renderer.setPixelRatio(window.devicePixelRatio);
+      renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2)); // Limit pixel ratio for performance
       
-      // Clear any existing canvases
+      // Clear container
       while (container.firstChild) {
         container.removeChild(container.firstChild);
       }
       
       container.appendChild(renderer.domElement);
-      console.log('Renderer initialized successfully');
+      
+      if (DEBUG) console.log('[Debug] Renderer initialized successfully');
     } catch (error) {
-      console.error('Failed to create WebGL renderer:', error);
-      throw new Error('WebGL initialization failed. Please check your browser settings.');
+      if (DEBUG) {
+        console.error('[Debug] Renderer creation failed:', error);
+        console.error('[Debug] WebGL Info:', {
+          isWebGL2: !!canvas.getContext('webgl2'),
+          isWebGL1: !!canvas.getContext('webgl'),
+          vendor: gl?.getParameter(gl.VENDOR),
+          renderer: gl?.getParameter(gl.RENDERER),
+          version: gl?.getParameter(gl.VERSION)
+        });
+      }
+      throw new InitializationError('WebGL initialization failed', { cause: error });
     }
 
     // Add orbit controls
@@ -391,15 +636,16 @@ export async function initializeSimulation(container: HTMLDivElement) {
       console.log(`New generation ${generation} spawned with ${creatures.length} creatures`);
     };
     
-    // Animation loop
+    // Animation loop with performance monitoring
     const animate = async (time: number) => {
+      const frameStartTime = performance.now();
+      
       requestAnimationFrame(animate);
       
-      // Calculate delta time
-      const delta = Math.min((time - lastTime) / 1000, 0.1); // Cap delta to prevent large jumps
+      // Calculate delta time and update FPS
+      const delta = Math.min((time - lastTime) / 1000, 0.1);
       lastTime = time;
       
-      // Update FPS counter
       frameCount++;
       if (time - lastFpsUpdate > 1000) {
         currentFps = Math.round(frameCount / ((time - lastFpsUpdate) / 1000));
@@ -412,48 +658,32 @@ export async function initializeSimulation(container: HTMLDivElement) {
       
       // Update simulation if not paused
       if (!isPaused) {
+        const updateStartTime = performance.now();
+        
         elapsedTime += delta;
         
-        // Update creature positions using physics engine
-        updatePositions(
-          creatures.filter(c => !c.isDead && activeCreatures.has(c.id)),
+        // Update creatures in batches
+        const physicsStartTime = performance.now();
+        const livingCreatures = creatures.filter(c => !c.isDead && activeCreatures.has(c.id));
+        
+        // Batch update creatures
+        batchUpdateCreatures(
+          livingCreatures,
+          {
+            creatures: livingCreatures,
+            foods: foods.filter(f => !f.isConsumed),
+            settings: world.settings,
+            getShortestDistance: world.getShortestDistance,
+            wrapPosition: world.wrapPosition
+          },
           delta,
-          world.settings.size
-        );
-        
-        // Update creatures' neural networks and behavior
-        for (const creature of creatures) {
-          // Skip dead or disposed creatures
-          if (creature.isDead || !activeCreatures.has(creature.id)) continue;
-          
-          try {
-            creature.update(delta, {
-              creatures: creatures.filter(c => !c.isDead && activeCreatures.has(c.id)),
-              foods: foods.filter(f => !f.isConsumed),
-              settings: world.settings,
-              getShortestDistance: world.getShortestDistance,
-              wrapPosition: world.wrapPosition
-            });
-          } catch (error) {
-            console.error(`Error updating creature ${creature.id}:`, error);
-            // Mark creature as dead if update fails
-            creature.isDead = true;
-          }
-        }
-        
-        // Check collisions between creatures
-        checkCreatureCollisions(
-          creatures.filter(c => !c.isDead && activeCreatures.has(c.id)),
-          world.settings.size
-        );
-        
-        // Check food collisions
-        checkFoodCollisions(
-          creatures.filter(c => !c.isDead && activeCreatures.has(c.id)),
-          foods,
-          world.settings.size,
           scene
         );
+        
+        performanceMetrics.physicsTime = performance.now() - physicsStartTime;
+        
+        // Check collisions between creatures
+        checkCreatureCollisions(livingCreatures, world.settings.size);
         
         // Remove consumed food
         const remainingFoods = foods.filter(food => !food.isConsumed);
@@ -468,55 +698,38 @@ export async function initializeSimulation(container: HTMLDivElement) {
           foods.push(food);
         }
         
-        // Check which creatures want to reproduce
-        const readyToReproduce: Creature[] = [];
-        for (const creature of creatures) {
-          if (
-            !creature.isDead && 
-            activeCreatures.has(creature.id) &&
-            creature.energy > creature.maxEnergy * 0.6 &&
-            Math.random() < 0.01 * delta
-          ) {
-            readyToReproduce.push(creature);
-          }
-        }
+        // Handle reproduction in batches
+        const readyToReproduce = livingCreatures.filter(creature => 
+          creature.energy > creature.maxEnergy * 0.6 &&
+          Math.random() < 0.01 * delta
+        );
         
-        // Handle reproduction
         for (const parent of readyToReproduce) {
-          // Find another parent nearby
-          let closestDistance = Infinity;
-          let closestMate: Creature | null = null;
+          // Find closest potential mate
+          const potentialMates = livingCreatures.filter(c => 
+            c !== parent &&
+            c.energy > c.maxEnergy * 0.6
+          );
           
-          for (const potentialMate of creatures) {
-            if (
-              potentialMate === parent || 
-              potentialMate.isDead || 
-              !activeCreatures.has(potentialMate.id)
-            ) {
-              continue;
+          const mate = potentialMates.reduce((closest, current) => {
+            const distance = world.getShortestDistance(parent.position, current.position).distance;
+            if (distance < 3 && (!closest || distance < world.getShortestDistance(parent.position, closest.position).distance)) {
+              return current;
             }
-            
-            const { distance } = world.getShortestDistance(parent.position, potentialMate.position);
-            if (distance < closestDistance && distance < 3) {
-              closestDistance = distance;
-              closestMate = potentialMate;
-            }
-          }
+            return closest;
+          }, null as Creature | null);
           
-          if (closestMate) {
+          if (mate) {
             try {
-              // Reduce energy of both parents
               parent.energy *= 0.7;
-              closestMate.energy *= 0.7;
+              mate.energy *= 0.7;
               parent.children++;
-              closestMate.children++;
+              mate.children++;
               
-              // Create child nearby
               const childX = parent.position.x + (Math.random() * 2 - 1);
               const childY = parent.position.y + (Math.random() * 2 - 1);
               
-              // Use async/await to properly handle the Promise
-              const child = await breedCreatures(scene, parent, closestMate, { x: childX, y: childY });
+              const child = await breedCreatures(scene, parent, mate, { x: childX, y: childY });
               if (child) {
                 creatures.push(child);
                 activeCreatures.add(child.id);
@@ -527,61 +740,55 @@ export async function initializeSimulation(container: HTMLDivElement) {
           }
         }
         
-        // Handle dead creatures
+        // Handle dead creatures and cleanup
         for (const creature of creatures) {
           if (creature.isDead && activeCreatures.has(creature.id)) {
-            // Fade out dead creatures
             const material = creature.mesh.material as THREE.MeshStandardMaterial;
             material.opacity = 0.3;
             material.transparent = true;
           }
         }
         
-        // Periodically clean up disposed creatures
+        // Periodic cleanup
         if (Math.random() < 0.01) {
           disposeDeadCreatures();
         }
         
-        // Reproduce/evolve if creature population is low
-        const livingCreatures = creatures.filter(c => !c.isDead && activeCreatures.has(c.id));
+        // Check population and spawn new generation if needed
         if (livingCreatures.length < INITIAL_CREATURE_COUNT / 3) {
-          console.log('Population low, spawning new generation');
-          spawnNewGeneration();
+          await spawnNewGeneration();
         }
         
-        // If selected creature died or was disposed, deselect it
-        if (
-          selectedCreature && 
-          (selectedCreature.isDead || !activeCreatures.has(selectedCreature.id))
-        ) {
-          if (selectedCreatureCallback) {
-            selectedCreatureCallback(null);
+        // Update camera focus on selected creature
+        if (selectedCreature) {
+          if (selectedCreature.isDead || !activeCreatures.has(selectedCreature.id)) {
+            if (selectedCreatureCallback) {
+              selectedCreatureCallback(null);
+            }
+            selectedCreature = null;
+          } else {
+            camera.position.set(
+              selectedCreature.position.x,
+              selectedCreature.position.y,
+              camera.position.z
+            );
+            controls.target.set(selectedCreature.position.x, selectedCreature.position.y, 0);
           }
-          selectedCreature = null;
         }
         
-        // Focus camera on selected creature if exists
-        if (
-          selectedCreature && 
-          !selectedCreature.isDead && 
-          activeCreatures.has(selectedCreature.id)
-        ) {
-          // 修正：Creatureを選択した時に常にトップダウン表示を維持する
-          // カメラのx, y座標のみを更新し、z座標（高さ）は変更しない
-          camera.position.set(
-            selectedCreature.position.x,
-            selectedCreature.position.y,
-            camera.position.z // 現在のz位置を維持
-          );
-          // トップダウン視点を維持するため、lookAtの代わりに直接カメラ位置を変更
-          controls.target.set(selectedCreature.position.x, selectedCreature.position.y, 0);
-        }
+        performanceMetrics.updateTime = performance.now() - updateStartTime;
       }
       
-      // Render scene
+      // Render scene with timing
+      const renderStartTime = performance.now();
       renderer.render(scene, camera);
+      performanceMetrics.renderTime = performance.now() - renderStartTime;
+      
+      // Update overall frame time and performance metrics
+      performanceMetrics.frameTime = performance.now() - frameStartTime;
+      updatePerformanceMetrics(renderer);
     };
-    
+
     // Start animation loop
     animate(0);
     
@@ -589,12 +796,13 @@ export async function initializeSimulation(container: HTMLDivElement) {
     const cleanup = () => {
       console.log('Cleaning up simulation resources');
       
+      // Remove event listeners first
       window.removeEventListener('resize', handleResize);
       renderer.domElement.removeEventListener('mousedown', handleMouseDown);
       renderer.domElement.removeEventListener('contextmenu', (e) => e.preventDefault());
       window.removeEventListener('keydown', handleKeyDown);
       
-      // Dispose of resources
+      // Dispose of creatures
       for (const creature of creatures) {
         if (activeCreatures.has(creature.id)) {
           try {
@@ -606,28 +814,16 @@ export async function initializeSimulation(container: HTMLDivElement) {
         }
       }
       
+      // Remove food
       for (const food of foods) {
         removeFood(food, scene);
       }
       
-      // Dispose of Three.js resources
-      renderer.dispose();
+      // Clean up Three.js resources
+      cleanupThreeJsResources(scene, renderer, controls);
       
       // Clean up TensorFlow.js resources
-      try {
-        // Safely dispose TensorFlow.js resources
-        tf.disposeVariables();
-        
-        // Force garbage collection of any remaining tensors
-        tf.tidy(() => {
-          // Empty tidy block to trigger cleanup
-        });
-        
-        // Get memory info for debugging
-        console.log('TensorFlow.js memory after cleanup:', tf.memory());
-      } catch (error) {
-        console.error('Error cleaning up TensorFlow resources:', error);
-      }
+      cleanupTensorFlowResources();
     };
     
     // Toggle pause function
@@ -647,19 +843,36 @@ export async function initializeSimulation(container: HTMLDivElement) {
       };
     };
     
-    // Set selected creature callback
-    const setSelectedCreatureCallback = (callback: (creature: Creature | null) => void) => {
-      selectedCreatureCallback = callback;
-    };
-    
     return {
       cleanup,
       togglePause,
       getStats,
-      setSelectedCreatureCallback,
+      getPerformanceMetrics: () => ({ ...performanceMetrics }),
+      setSelectedCreatureCallback: (callback: (creature: Creature | null) => void) => {
+        selectedCreatureCallback = callback;
+        // If there's already a selected creature, call the callback immediately
+        if (selectedCreature) {
+          callback(selectedCreature);
+        }
+      }
     };
   } catch (error) {
-    console.error('Failed to initialize simulation:', error);
-    throw error;
+    if (DEBUG) {
+      console.error('[Debug] Simulation initialization failed:', error);
+      console.error('[Debug] Error details:', {
+        name: error.name,
+        message: error.message,
+        cause: error.cause,
+        stack: error.stack
+      });
+    }
+    
+    // Ensure proper error propagation with context
+    if (error instanceof NetworkInitializationError ||
+        error instanceof InitializationError ||
+        error instanceof ResourceError) {
+      throw error;
+    }
+    throw new InitializationError('Failed to initialize simulation', { cause: error });
   }
 }

@@ -5,6 +5,33 @@
     <link rel="icon" type="image/svg+xml" href="./favicon.ico" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <title>Geneuron - Neural Evolution Simulation</title>
+    <script>
+      // Ensure WebGL is available and working
+      window.addEventListener('load', function() {
+        try {
+          const canvas = document.createElement('canvas');
+          const gl = canvas.getContext('webgl2') || canvas.getContext('webgl');
+          
+          if (!gl) {
+            console.error('WebGL not supported');
+            document.body.innerHTML = '<div style="color: red; padding: 20px;">WebGL is not supported in your browser. Please try a different browser.</div>';
+            return;
+          }
+          
+          // Test WebGL functionality
+          try {
+            gl.getExtension('OES_texture_float');
+            console.log('WebGL initialized successfully');
+          } catch (e) {
+            console.error('WebGL extension test failed:', e);
+            document.body.innerHTML = '<div style="color: red; padding: 20px;">WebGL initialization failed. Please check your graphics drivers.</div>';
+          }
+        } catch (e) {
+          console.error('WebGL context creation failed:', e);
+          document.body.innerHTML = '<div style="color: red; padding: 20px;">Failed to initialize WebGL. Please try a different browser.</div>';
+        }
+      });
+    </script>
   </head>
   <body>
     <div id="root"></div>

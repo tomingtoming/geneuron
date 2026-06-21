@@ -1,7 +1,9 @@
 import * as THREE from 'three';
 import { v4 as uuidv4 } from 'uuid';
+import * as tf from '@tensorflow/tfjs';
 import { NeuralNetwork } from '../neural/network';
 import { Food, consumeFood } from '../food/food';
+import { WorldContext } from '../world/types';
 
 export interface CreatureConfig {
   position?: { x: number; y: number };
@@ -32,8 +34,61 @@ export interface Creature {
   isDead: boolean;
   color: number;
   size: number;
-  update: (delta: number, world: any) => void;
+  update: (delta: number, world: WorldContext) => void;
   dispose: () => void;
+}
+
+// Shared resources for all creatures to improve performance
+const sharedGeometries = {
+  body: null as THREE.SphereGeometry | null,
+  nose: null as THREE.ConeGeometry | null,
+  ring: null as THREE.RingGeometry | null
+};
+
+const sharedMaterials = {
+  body: null as THREE.MeshStandardMaterial | null,
+  nose: null as THREE.MeshStandardMaterial | null,
+  ring: null as THREE.MeshBasicMaterial | null
+};
+
+/**
+ * Initialize shared resources for creatures
+ * @param size Base size for creature meshes
+ */
+function initializeSharedResources(size: number): void {
+  if (!sharedGeometries.body) {
+    sharedGeometries.body = new THREE.SphereGeometry(size, 16, 12);
+    sharedGeometries.nose = new THREE.ConeGeometry(0.1, 0.3, 8);
+    sharedGeometries.ring = new THREE.RingGeometry(size * 1.2, size * 1.3, 32);
+  }
+
+  if (!sharedMaterials.body) {
+    sharedMaterials.body = new THREE.MeshStandardMaterial({
+      color: 0x3a7ca5,
+      emissive: 0x072940,
+      emissiveIntensity: 0.2,
+      roughness: 0.7,
+    });
+    sharedMaterials.nose = new THREE.MeshStandardMaterial({ color: 0xffffff });
+    sharedMaterials.ring = new THREE.MeshBasicMaterial({
+      color: 0x00ff00,
+      side: THREE.DoubleSide,
+      transparent: true,
+      opacity: 0.7
+    });
+  }
+}
+
+/**
+ * Dispose of shared resources
+ */
+export function disposeSharedResources(): void {
+  Object.values(sharedGeometries).forEach(geometry => {
+    if (geometry) geometry.dispose();
+  });
+  Object.values(sharedMaterials).forEach(material => {
+    if (material) material.dispose();
+  });
 }
 
 /**
@@ -63,40 +118,32 @@ export async function createCreature(
     color: 0x3a7ca5,
     size: 0.5
   };
+
+  // Initialize shared resources if needed
+  initializeSharedResources(config.size!);
   
-  // Create visual representation
-  const geometry = new THREE.SphereGeometry(config.size!, 16, 12);
-  const material = new THREE.MeshStandardMaterial({
-    color: config.color!,
-    emissive: 0x072940,
-    emissiveIntensity: 0.2,
-    roughness: 0.7,
-  });
-  const mesh = new THREE.Mesh(geometry, material);
+  // Create mesh using shared resources
+  const bodyMaterial = sharedMaterials.body!.clone();
+  bodyMaterial.color.setHex(config.color!);
+  const mesh = new THREE.Mesh(sharedGeometries.body!, bodyMaterial);
   
-  // Add visual indication of direction (a small "nose")
-  const noseGeometry = new THREE.ConeGeometry(0.1, 0.3, 8);
-  const noseMaterial = new THREE.MeshStandardMaterial({ color: 0xffffff });
-  const nose = new THREE.Mesh(noseGeometry, noseMaterial);
+  // Add nose using shared resources
+  const nose = new THREE.Mesh(sharedGeometries.nose!, sharedMaterials.nose!);
   nose.rotation.x = Math.PI / 2;
   nose.position.set(0, 0, config.size! * 0.8);
   mesh.add(nose);
   
-  // Add energy indicator ring
-  const ringGeometry = new THREE.RingGeometry(config.size! * 1.2, config.size! * 1.3, 32);
-  const ringMaterial = new THREE.MeshBasicMaterial({ 
-    color: 0x00ff00,
-    side: THREE.DoubleSide,
-    transparent: true,
-    opacity: 0.7
-  });
-  const ring = new THREE.Mesh(ringGeometry, ringMaterial);
+  // Add energy ring using shared resources
+  const ring = new THREE.Mesh(sharedGeometries.ring!, sharedMaterials.ring!.clone());
   ring.rotation.x = -Math.PI / 2;
   mesh.add(ring);
   
   // Position the creature
   mesh.position.set(position.x, position.y, 0);
   scene.add(mesh);
+  
+  // Add frustum culling optimization
+  mesh.frustumCulled = true;
   
   // Create neural network (brain)
   let brain: NeuralNetwork;
@@ -149,7 +196,7 @@ export async function createCreature(
   const creature: Creature = {
     ...initialState,
     
-    update(delta: number, world: any): void {
+    update(delta: number, world: WorldContext): void {
       // If already dead, don't update
       if (this.isDead) return;
       
@@ -412,4 +459,198 @@ export async function breedCreatures(
     generation,
     childBrain
   );
+}
+
+/**
+ * Updates multiple creatures in a batch to improve performance
+ * @param creatures Array of creatures to update
+ * @param world World context for updates
+ * @param delta Time delta
+ */
+export function batchUpdateCreatures(
+  creatures: Creature[],
+  world: WorldContext,
+  delta: number,
+  scene: THREE.Scene
+): void {
+  if (creatures.length === 0) return;
+
+  // Filter out dead creatures first
+  const livingCreatures = creatures.filter(c => !c.isDead);
+  if (livingCreatures.length === 0) return;
+
+  // Process updates in batches for better performance
+  const BATCH_SIZE = 32;
+  for (let i = 0; i < livingCreatures.length; i += BATCH_SIZE) {
+    const batch = livingCreatures.slice(i, i + BATCH_SIZE);
+    
+    tf.tidy(() => {
+      // Prepare batch inputs
+      const inputs = batch.map(creature => {
+        // Find closest food
+        let closestFoodDistance = Infinity;
+        let closestFoodDx = 0;
+        let closestFoodDy = 0;
+
+        for (const food of world.foods) {
+          if (food.isConsumed) continue;
+          
+          const { dx, dy, distance } = world.getShortestDistance(creature.position, food.position);
+          
+          if (distance < closestFoodDistance) {
+            closestFoodDistance = distance;
+            closestFoodDx = dx;
+            closestFoodDy = dy;
+          }
+        }
+
+        // Find closest creature
+        let closestCreatureDistance = Infinity;
+        let closestCreatureDx = 0;
+        let closestCreatureDy = 0;
+
+        for (const other of livingCreatures) {
+          if (other === creature) continue;
+          
+          const { dx, dy, distance } = world.getShortestDistance(creature.position, other.position);
+          
+          if (distance < closestCreatureDistance) {
+            closestCreatureDistance = distance;
+            closestCreatureDx = dx;
+            closestCreatureDy = dy;
+          }
+        }
+
+        // Calculate wall distance
+        const halfSize = world.settings.size / 2;
+        const distToWallX = Math.min(
+          halfSize - Math.abs(creature.position.x),
+          halfSize + Math.abs(creature.position.x)
+        );
+        const distToWallY = Math.min(
+          halfSize - Math.abs(creature.position.y),
+          halfSize + Math.abs(creature.position.y)
+        );
+        const wallDistance = Math.min(distToWallX, distToWallY);
+
+        // Return normalized inputs
+        return [
+          closestFoodDistance === Infinity ? 0 : closestFoodDx / world.settings.size,
+          closestFoodDistance === Infinity ? 0 : closestFoodDy / world.settings.size,
+          creature.energy / creature.maxEnergy,
+          creature.velocity.x / 5,
+          creature.velocity.y / 5,
+          closestCreatureDistance === Infinity ? 0 : closestCreatureDx / world.settings.size,
+          closestCreatureDistance === Infinity ? 0 : closestCreatureDy / world.settings.size,
+          wallDistance / (world.settings.size / 2)
+        ];
+      });
+
+      try {
+        // Update energy and age for all creatures in batch
+        batch.forEach(creature => {
+          creature.age += delta;
+          creature.energy -= delta * 0.5;
+
+          if (creature.energy <= 0) {
+            creature.isDead = true;
+            return;
+          }
+
+          creature.fitness = creature.age + (creature.energy / 10);
+        });
+
+        // Get predictions for all creatures in batch using batch prediction
+        const predictions = batch[0].brain.predictBatch(inputs);
+        
+        // Apply predictions and update creatures
+        batch.forEach((creature, index) => {
+          if (creature.isDead) return;
+
+          const [rotationChange, acceleration, reproduction] = predictions[index];
+
+          // Apply rotation change
+          creature.rotation += (rotationChange * 2 - 1) * delta * 3;
+
+          // Apply acceleration
+          const accelerationAmount = acceleration * delta * 10;
+          creature.velocity.x += Math.cos(creature.rotation) * accelerationAmount;
+          creature.velocity.y += Math.sin(creature.rotation) * accelerationAmount;
+
+          // Apply friction
+          const friction = 0.98;
+          creature.velocity.x *= friction;
+          creature.velocity.y *= friction;
+
+          // Limit velocity
+          const maxVelocity = 5;
+          const velocityMagnitude = Math.sqrt(
+            creature.velocity.x * creature.velocity.x + 
+            creature.velocity.y * creature.velocity.y
+          );
+
+          if (velocityMagnitude > maxVelocity) {
+            const scale = maxVelocity / velocityMagnitude;
+            creature.velocity.x *= scale;
+            creature.velocity.y *= scale;
+          }
+
+          // Move creature
+          creature.position.x += creature.velocity.x * delta;
+          creature.position.y += creature.velocity.y * delta;
+
+          // Handle world wrapping
+          const wrapped = world.wrapPosition(creature.position);
+          creature.position.x = wrapped.x;
+          creature.position.y = wrapped.y;
+
+          // Update mesh position and rotation
+          creature.mesh.position.set(creature.position.x, creature.position.y, 0);
+          creature.mesh.rotation.z = creature.rotation;
+
+          // Update energy ring
+          const ring = creature.mesh.children[1] as THREE.Mesh;
+          const ringMaterial = ring.material as THREE.MeshBasicMaterial;
+          const energyRatio = creature.energy / creature.maxEnergy;
+          ringMaterial.color.setRGB(1 - energyRatio, energyRatio, 0);
+
+          // Check for nearby food
+          if (inputs[index][0] !== 0 || inputs[index][1] !== 0) {
+            const foodDistance = Math.sqrt(
+              inputs[index][0] * inputs[index][0] + 
+              inputs[index][1] * inputs[index][1]
+            ) * world.settings.size;
+
+            if (foodDistance < creature.size + 0.5) {
+              // Find the closest food again (since we cached the inputs)
+              let closestFood: Food | null = null;
+              let minDist = Infinity;
+              
+              for (const food of world.foods) {
+                if (food.isConsumed) continue;
+                const { distance } = world.getShortestDistance(creature.position, food.position);
+                if (distance < minDist) {
+                  minDist = distance;
+                  closestFood = food;
+                }
+              }
+
+              if (closestFood && minDist < creature.size + 0.5) {
+                creature.energy = Math.min(creature.maxEnergy, creature.energy + closestFood.energy);
+                consumeFood(closestFood, scene);
+              }
+            }
+          }
+
+          // Handle reproduction
+          if (reproduction > 0.8 && creature.energy > creature.maxEnergy * 0.6) {
+            creature.energy *= 0.6;
+            creature.children++;
+          }
+        });
+      } catch (error) {
+        console.error('Error during batch update:', error);
+      }
+    });
+  }
 }

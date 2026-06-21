@@ -1,29 +1,64 @@
 import { useEffect, useRef, useState, useLayoutEffect } from 'react';
 import { initializeSimulation } from './core/world/simulation';
+import { SimulationControls, SimulationStats, PerformanceMetrics } from './core/world/types';
+import { Creature } from './core/creature/creature';
 import ControlsPanel from './components/ControlsPanel';
 import StatsPanel from './components/StatsPanel';
 import CreatureInfo from './components/CreatureInfo';
+import PerformancePanel from './components/PerformancePanel';
+
+type SelectedCreature = Pick<Creature, 
+  'id' | 
+  'age' | 
+  'energy' | 
+  'generation' | 
+  'position' | 
+  'velocity' | 
+  'rotation' | 
+  'fitness' | 
+  'children'
+> & {
+  brain: {
+    inputSize: number;
+    outputSize: number;
+    hiddenLayers: number[];
+  };
+};
+
+const defaultPerformanceMetrics: PerformanceMetrics = {
+  renderTime: 0,
+  updateTime: 0,
+  physicsTime: 0,
+  neuralNetworkTime: 0,
+  frameTime: 0,
+  memoryUsage: {
+    geometries: 0,
+    textures: 0,
+    tensors: 0,
+  },
+};
 
 function App() {
   const canvasRef = useRef<HTMLDivElement>(null);
-  const simulationRef = useRef<any>(null);
+  const simulationRef = useRef<SimulationControls | null>(null);
   const initializationAttempted = useRef<boolean>(false);
-  const initializationPromise = useRef<Promise<any> | null>(null);
+  const initializationPromise = useRef<Promise<SimulationControls> | null>(null);
   const [isPaused, setIsPaused] = useState(false);
   const [isInitializing, setIsInitializing] = useState(true);
   const [initError, setInitError] = useState<string | null>(null);
-  const [stats, setStats] = useState({
+  const [stats, setStats] = useState<SimulationStats>({
     fps: 0,
     creatureCount: 0,
     foodCount: 0,
     generation: 0,
     elapsedTime: 0,
   });
-  const [selectedCreature, setSelectedCreature] = useState<any>(null);
+  const [selectedCreature, setSelectedCreature] = useState<SelectedCreature | null>(null);
   const [simulationParams, setSimulationParams] = useState({
     mutationRate: 0.05,
     foodSpawnRate: 0.5
   });
+  const [performanceMetrics, setPerformanceMetrics] = useState<PerformanceMetrics>(defaultPerformanceMetrics);
 
   // Ensure canvas container is mounted before initializing
   useLayoutEffect(() => {
@@ -53,6 +88,7 @@ function App() {
 
         console.log('Starting simulation initialization');
         setIsInitializing(true);
+        setInitError(null); // Clear any previous errors
         initializationAttempted.current = true;
 
         // Create initialization promise
@@ -74,7 +110,18 @@ function App() {
         await initializationPromise.current;
       } catch (error) {
         console.error('Failed to initialize simulation:', error);
-        setInitError(error instanceof Error ? error.message : 'Failed to initialize simulation');
+        
+        // Construct a more detailed error message
+        let errorMessage = 'Failed to initialize simulation';
+        if (error instanceof Error) {
+          errorMessage = `${error.name}: ${error.message}`;
+          if (error.cause) {
+            const cause = error.cause as Error;
+            errorMessage += `\nCause: ${cause.message}`;
+          }
+        }
+        
+        setInitError(errorMessage);
         setIsInitializing(false);
         initializationAttempted.current = false; // Allow retry on error
         initializationPromise.current = null;
@@ -92,9 +139,17 @@ function App() {
         setStats(simulationRef.current.getStats());
       }
     }, 1000);
+
+    // Add performance monitoring interval
+    const performanceInterval = setInterval(() => {
+      if (simulationRef.current) {
+        setPerformanceMetrics(simulationRef.current.getPerformanceMetrics());
+      }
+    }, 1000);
     
     return () => {
       clearInterval(statsInterval);
+      clearInterval(performanceInterval);
       if (simulationRef.current) {
         simulationRef.current.cleanup();
         simulationRef.current = null;
@@ -148,7 +203,10 @@ function App() {
           borderRadius: '8px',
           zIndex: 10
         }}>
-          Initializing simulation...
+          <div>Initializing simulation...</div>
+          <div style={{ fontSize: '0.8em', marginTop: '10px', color: '#999' }}>
+            Configuring WebGL and TensorFlow.js...
+          </div>
         </div>
       ) : initError ? (
         <div className="error" style={{ 
@@ -157,20 +215,24 @@ function App() {
           left: '50%',
           transform: 'translate(-50%, -50%)',
           padding: '20px',
-          textAlign: 'center',
-          color: 'red',
-          backgroundColor: 'rgba(0, 0, 0, 0.7)',
+          textAlign: 'left',
+          color: '#ff4444',
+          backgroundColor: 'rgba(0, 0, 0, 0.85)',
           borderRadius: '8px',
-          zIndex: 10
+          zIndex: 10,
+          maxWidth: '80%',
+          whiteSpace: 'pre-wrap'
         }}>
-          <div>Error: {initError}</div>
+          <div style={{ marginBottom: '10px' }}>Initialization Error:</div>
+          <div style={{ fontFamily: 'monospace', fontSize: '0.9em' }}>{initError}</div>
           <button 
             onClick={() => {
               setInitError(null);
+              setIsInitializing(true);
               initializationAttempted.current = false;
             }}
             style={{
-              marginTop: '10px',
+              marginTop: '15px',
               padding: '8px 16px',
               border: 'none',
               borderRadius: '4px',
@@ -179,12 +241,21 @@ function App() {
               cursor: 'pointer'
             }}
           >
-            Retry
+            Retry Initialization
           </button>
+          <div style={{ 
+            fontSize: '0.8em', 
+            marginTop: '10px', 
+            color: '#999',
+            fontStyle: 'italic' 
+          }}>
+            If the error persists, try refreshing the page or check browser compatibility.
+          </div>
         </div>
       ) : (
         <div className="ui-container" style={{}} data-testid="ui-container">
           <StatsPanel stats={stats} />
+          <PerformancePanel metrics={performanceMetrics} />
           <ControlsPanel 
             isPaused={isPaused} 
             onTogglePause={handleTogglePause}
